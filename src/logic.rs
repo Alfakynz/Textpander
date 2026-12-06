@@ -40,6 +40,31 @@ pub fn detect_case(word: &str) -> CaseStyle {
     }
 }
 
+/// Like `expand`, but tolerates "prefix" characters typed right before the
+/// abbreviation, e.g. "(bjr" or "#Bjr". The whole word is tried first (so
+/// abbreviations that themselves start with such a character, like "->",
+/// still work), then with each leading prefix character removed in turn.
+/// Returns the byte offset where the abbreviation starts within `word` and
+/// its expansion; everything before that offset must be left untouched.
+pub fn expand_with_prefixes(
+    map: &HashMap<String, String>,
+    prefixes: &[char],
+    word: &str,
+) -> Option<(usize, String)> {
+    let mut start = 0;
+    loop {
+        let rest = &word[start..];
+        if let Some(expansion) = expand(map, rest) {
+            return Some((start, expansion));
+        }
+        let first = rest.chars().next()?;
+        if !prefixes.contains(&first) {
+            return None;
+        }
+        start += first.len_utf8();
+    }
+}
+
 fn capitalize_first(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {
@@ -126,6 +151,41 @@ mod tests {
     fn multi_word_expansion_all_upper() {
         let m = sample_map();
         assert_eq!(expand(&m, "BTW"), Some("BY THE WAY".to_string()));
+    }
+
+    #[test]
+    fn prefixes_are_skipped_and_case_is_kept() {
+        let m = sample_map();
+        let pre = ['(', '#', '-'];
+        assert_eq!(
+            expand_with_prefixes(&m, &pre, "pls"),
+            Some((0, "please".to_string()))
+        );
+        assert_eq!(
+            expand_with_prefixes(&m, &pre, "(pls"),
+            Some((1, "please".to_string()))
+        );
+        assert_eq!(
+            expand_with_prefixes(&m, &pre, "#(Pls"),
+            Some((2, "Please".to_string()))
+        );
+        assert_eq!(
+            expand_with_prefixes(&m, &pre, "((PLS"),
+            Some((2, "PLEASE".to_string()))
+        );
+        assert_eq!(expand_with_prefixes(&m, &pre, "(xyz"), None);
+        assert_eq!(expand_with_prefixes(&m, &pre, "(("), None);
+        assert_eq!(expand_with_prefixes(&m, &pre, "[pls"), None); // '[' not a prefix here
+    }
+
+    #[test]
+    fn abbreviation_starting_with_a_prefix_char_still_works() {
+        let mut m = sample_map();
+        m.insert("->".to_string(), "\u{2192}".to_string());
+        assert_eq!(
+            expand_with_prefixes(&m, &['-'], "->"),
+            Some((0, "\u{2192}".to_string()))
+        );
     }
 
     #[test]

@@ -99,6 +99,10 @@ static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 /// Remembers the most recent expansion so a Backspace pressed immediately
 /// afterwards can undo it (restoring exactly what was typed).
 struct LastExpansion {
+    /// Characters typed before the abbreviation (e.g. the "(" in "(bjr"):
+    /// they are never deleted, only tracked so the word stays complete.
+    prefix: String,
+    /// The abbreviation exactly as typed.
     typed: String,
     /// Number of Backspaces needed to erase the expansion + its boundary key.
     delete_len: usize,
@@ -110,6 +114,8 @@ struct AppState {
     settings_path: PathBuf,
     /// Characters that trigger an expansion attempt (Enter and Tab always do).
     boundary_chars: Vec<char>,
+    /// Characters allowed right before an abbreviation, e.g. "(bjr".
+    prefix_chars: Vec<char>,
     enabled: bool,
     tray_visible: bool,
     start_on_login: bool,
@@ -276,14 +282,15 @@ const DEFAULT_REPLACEMENTS: &str = r#"{
 }
 "#;
 
-const DEFAULT_SETTINGS: &str = r#"{
+const DEFAULT_SETTINGS: &str = r##"{
     "enabled": true,
     "show_tray_icon": true,
     "start_on_login": false,
     "clear_autocomplete": true,
-    "characters": [" ", ",", ".", ";", ":", "!", "?", ")", "\"", "\n"]
+    "characters": [" ", ",", ".", ";", ":", "!", "?", ")", "\"", "\n"],
+    "prefix_characters": ["(", "[", "{", "#", "~", "\\", "_", "-", "'", "/", "%", "&", "|", "`", "^", "@", "=", "+", "*", "$"]
 }
-"#;
+"##;
 
 /// App-level settings, persisted to config.json (separate from the
 /// abbreviation list in replacements.json).
@@ -307,10 +314,19 @@ struct AppSettings {
     /// Only the first character of each entry is used.
     #[serde(default = "default_boundary_characters")]
     characters: Vec<String>,
+    /// Characters that may directly precede an abbreviation without
+    /// preventing the match: with "(" in this list, typing "(bjr " expands to
+    /// "(bonjour ". Only the first character of each entry is used.
+    #[serde(default = "default_prefix_characters")]
+    prefix_characters: Vec<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_prefix_characters() -> Vec<String> {
+    "([{#~\\_-'/%&|`^@=+*$".chars().map(String::from).collect()
 }
 
 fn default_boundary_characters() -> Vec<String> {
@@ -325,16 +341,21 @@ impl Default for AppSettings {
             start_on_login: false,
             clear_autocomplete: true,
             characters: default_boundary_characters(),
+            prefix_characters: default_prefix_characters(),
         }
     }
 }
 
+fn first_chars(entries: &[String]) -> Vec<char> {
+    entries.iter().filter_map(|s| s.chars().next()).collect()
+}
+
 fn boundary_chars_from_settings(settings: &AppSettings) -> Vec<char> {
-    settings
-        .characters
-        .iter()
-        .filter_map(|s| s.chars().next())
-        .collect()
+    first_chars(&settings.characters)
+}
+
+fn prefix_chars_from_settings(settings: &AppSettings) -> Vec<char> {
+    first_chars(&settings.prefix_characters)
 }
 
 /// Reads a config file (creating it with defaults if missing) and strips a
@@ -367,6 +388,7 @@ fn persist_settings(state: &AppState) {
         start_on_login: state.start_on_login,
         clear_autocomplete: state.clear_autocomplete,
         characters: state.boundary_chars.iter().map(|c| c.to_string()).collect(),
+        prefix_characters: state.prefix_chars.iter().map(|c| c.to_string()).collect(),
     };
     let Ok(text) = serde_json::to_string_pretty(&settings) else {
         return;
@@ -562,6 +584,7 @@ pub fn run() {
             replacements_path,
             settings_path,
             boundary_chars: boundary_chars_from_settings(&settings),
+            prefix_chars: prefix_chars_from_settings(&settings),
             enabled: settings.enabled,
             tray_visible: settings.show_tray_icon,
             start_on_login: settings.start_on_login,
@@ -851,6 +874,7 @@ fn reload_config() {
         }
         if let Ok(settings) = &settings {
             s.boundary_chars = boundary_chars_from_settings(settings);
+            s.prefix_chars = prefix_chars_from_settings(settings);
             s.enabled = settings.enabled;
             s.start_on_login = settings.start_on_login;
             s.clear_autocomplete = settings.clear_autocomplete;
@@ -1062,7 +1086,7 @@ fn handle_keydown(vk: i32, scan_code: u32) -> bool {
 
         // Right after an expansion: undo it.
         if let Some(last) = state.last_expansion.take() {
-            state.buffer.clone_from(&last.typed);
+            state.buffer = format!("{}{}", last.prefix, last.typed);
             state.suppress_expansion = true;
             state.suppress_next_keyup = Some(VK_BACK);
             drop(guard);
@@ -1121,10 +1145,15 @@ fn handle_keydown(vk: i32, scan_code: u32) -> bool {
     };
 
     if !skip_due_to_undo && !state.buffer.is_empty() {
-        if let Some(expansion) = logic::expand(&state.config, &state.buffer) {
-            let typed = mem::take(&mut state.buffer);
+        if let Some((start, expansion)) =
+            logic::expand_with_prefixes(&state.config, &state.prefix_chars, &state.buffer)
+        {
+            // Only the abbreviation is replaced; any prefix before it stays.
+            let mut typed = mem::take(&mut state.buffer);
+            let prefix: String = typed.drain(..start).collect();
             let abbr_len = typed.chars().count();
             state.last_expansion = Some(LastExpansion {
+                prefix,
                 typed,
                 delete_len: expansion.chars().count() + 1, // +1: the boundary key
             });
